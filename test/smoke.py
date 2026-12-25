@@ -29,10 +29,10 @@ BASE = f"http://127.0.0.1:{PORT}"
 FAILURES = []
 
 
-def request(payload, raw=None):
+def request(payload, raw=None, path="/classify"):
     data = raw if raw is not None else json.dumps(payload).encode()
     req = urllib.request.Request(
-        f"{BASE}/classify", data=data, headers={"Content-Type": "application/json"}
+        f"{BASE}{path}", data=data, headers={"Content-Type": "application/json"}
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -219,6 +219,109 @@ def check_real_router(binary, router_dir):
               f"status {st}: {body}")
         check("R: the cut text still routes to code generation",
               bool(scores) and max(scores, key=scores.get) == "code generation", str(scores))
+
+
+def near(got, want, tol=1e-5):
+    return len(got) == len(want) and all(abs(a - b) <= tol for a, b in zip(got, want))
+
+
+def check_embeddings(binary, tmp):
+    """P: vectors, against the HuggingFace tokenizer + ONNX Runtime in Python
+    (fixtures/make_tiny_search.py). The fixture has no manifest, so the task is
+    inferred from its config."""
+    embed = HERE / "fixtures" / "tiny-embed"
+    golden = json.loads((embed / "golden.json").read_text(encoding="utf-8"))
+
+    def vectors(texts):
+        st, body = request({"input": texts}, path="/embeddings")
+        return st, body, [d["embedding"] for d in body.get("data", [])]
+
+    def matches(got, key):
+        return len(got) == len(golden) and all(near(v, g[key]) for v, g in zip(got, golden))
+
+    texts = [g["input"] for g in golden]
+    with Server(binary, embed) as s:
+        check("P: embedding server ready", s.wait_ready())
+        st, body, got = vectors(texts)
+        check("P: GOLDEN mean-pooled unit vectors", st == 200 and matches(got, "mean"), str(body)[:300])
+        check(
+            "P: truncation is reported per text",
+            [d.get("truncated") for d in body.get("data", [])] == [g["truncated"] for g in golden],
+        )
+        check(
+            "P: usage counts every token",
+            body.get("usage", {}).get("prompt_tokens") == sum(g["tokens"] for g in golden),
+        )
+        check("P: a single string works", near((vectors(texts[0])[2] or [[]])[0], golden[0]["mean"]))
+        for payload in ({}, {"input": 5}, {"input": ["a", 5]}):
+            st, _ = request(payload, path="/embeddings")
+            check(f"P: {payload} is 400", st == 400, str(st))
+        for path, payload in (
+            ("/classify", {"text": "hello"}),
+            ("/rerank", {"query": "a", "documents": ["b"]}),
+        ):
+            st, _ = request(payload, path=path)
+            check(f"P: {path} on an embedding model is 400", st == 400, str(st))
+        with urllib.request.urlopen(f"{BASE}/ran_on", timeout=5) as r:
+            ran = json.loads(r.read())
+        check(
+            "P: /ran_on counts the runs, refused requests excluded",
+            ran.get("CPU", {}).get("ops") == len(golden) + 1,
+            str(ran),
+        )
+        out = s.stop()
+        check("P: guessed pooling is said out loud", "assuming MEAN pooling" in out, out[-200:])
+
+    modes = {"pooling_mode_mean_tokens": False, "pooling_mode_cls_token": True}
+    cls = variant(embed, tmp, "embed-cls")
+    (cls / "1_Pooling").mkdir()
+    (cls / "1_Pooling" / "config.json").write_text(json.dumps(modes))
+    with Server(binary, cls) as s:
+        check("P: 1_Pooling server ready", s.wait_ready())
+        check("P: GOLDEN 1_Pooling/config.json picks the first token", matches(vectors(texts)[2], "cls"))
+    raw = variant(embed, tmp, "embed-raw")
+    (raw / "manifest.json").write_text(
+        json.dumps({"task": "feature-extraction", "pooling": "mean", "normalize": False})
+    )
+    with Server(binary, raw) as s:
+        check("P: manifest server ready", s.wait_ready())
+        check("P: GOLDEN manifest turns normalizing off", matches(vectors(texts)[2], "mean_raw"))
+    bad = variant(embed, tmp, "embed-bad")
+    (bad / "manifest.json").write_text(json.dumps({"task": "feature-extraction", "pooling": "max"}))
+    with Server(binary, bad) as s:
+        check("P: unknown pooling rejected", not s.wait_ready(timeout=10))
+
+
+def check_reranking(binary, tmp):
+    """Q: relevance scores for query and passage pairs, against the same Python
+    reference. The fixture's scores depend on segment ids, and one passage is
+    past the window."""
+    rank = HERE / "fixtures" / "tiny-rank"
+    g = json.loads((rank / "golden.json").read_text(encoding="utf-8"))
+    ask = {"query": g["query"], "documents": g["documents"]}
+    with Server(binary, rank) as s:
+        check("Q: reranking server ready", s.wait_ready())
+        st, body = request(ask, path="/rerank")
+        got = body.get("results", [])
+        by_index = {r["index"]: r for r in got}
+        check(
+            "Q: GOLDEN raw scores",
+            st == 200 and near([by_index[i]["relevance_score"] for i in sorted(by_index)], g["scores"]),
+            str(body)[:300],
+        )
+        check(
+            "Q: truncation is reported per passage",
+            [by_index[i]["truncated"] for i in sorted(by_index)] == g["truncated"],
+        )
+        order = sorted(range(len(g["scores"])), key=lambda i: -g["scores"][i])
+        check("Q: best passage first", [r["index"] for r in got] == order)
+        st, body = request({**ask, "top_n": 2}, path="/rerank")
+        check("Q: top_n keeps the best", [r["index"] for r in body.get("results", [])] == order[:2])
+        for payload in ({"query": "a"}, {"query": 1, "documents": ["b"]}, {"query": "a", "documents": "b"}):
+            st, _ = request(payload, path="/rerank")
+            check(f"Q: {payload} is 400", st == 400, str(st))
+        st, _ = request({"input": "a"}, path="/embeddings")
+        check("Q: /embeddings on a reranking model is 400", st == 400, str(st))
 
 
 def main():
@@ -856,6 +959,9 @@ def main():
             ready = s.wait_ready(timeout=10)
             out = s.stop()
             check(name, not ready, out[-200:])
+
+    check_embeddings(binary, tmp)
+    check_reranking(binary, tmp)
 
     if args.router_dir:
         check_real_router(binary, args.router_dir)

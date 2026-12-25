@@ -1,0 +1,21 @@
+{
+ "query": "where is the red bicycle",
+ "documents": [
+  "the bicycle is by the wall",
+  "tax return",
+  "one two three four five six one two three four five six one two three four five six one two three four five six one two three four five six one two three four five six one two three four five six one two three four five six one two three four five six one two three four five six ",
+  "caf\u00e9"
+ ],
+ "scores": [
+  0.20127041637897491,
+  -0.3110116124153137,
+  -0.03964146971702576,
+  -0.3213943839073181
+ ],
+ "truncated": [
+  false,
+  false,
+  true,
+  false
+ ]
+}
