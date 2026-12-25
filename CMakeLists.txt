@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 # The release tag must equal VERSION (release.yml checks); /health reports it.
-project(ort-server VERSION 0.4.0 LANGUAGES CXX)
+project(ort-server VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,7 +31,11 @@ FetchContent_MakeAvailable(httplib json)
 # Microsoft publishes per-platform CPU archives on the onnxruntime releases page.
 # Per-archive SHA256 pins (recompute when bumping ONNXRUNTIME_VERSION — see
 # docs/UPGRADING-ORT.md).
-if(WIN32)
+if(ANDROID)
+  # Microsoft ships Android as a Maven archive: headers/ and jni/<abi>/.
+  set(_ort_pkg "onnxruntime-android-${ONNXRUNTIME_VERSION}")
+  set(_ort_sha256 "077dec5e2d821234c7dc0aba584bec8f999854b546c754cab93a90741c56fbeb")
+elseif(WIN32)
   set(_ort_pkg "onnxruntime-win-x64-${ONNXRUNTIME_VERSION}")
   set(_ort_ext "zip")
   set(_ort_sha256 "c5c81710938e68079ff1a192b04897faabe4b43830d48f39f27ecd4e16138bfc")
@@ -48,11 +52,19 @@ else()
   set(_ort_ext "tgz")
   set(_ort_sha256 "547e40a48f1fe73e3f812d7c88a948612c23f896b91e4e2ee1e232d7b468246f")
 endif()
-FetchContent_Declare(onnxruntime
-  URL "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/${_ort_pkg}.${_ort_ext}"
-  URL_HASH SHA256=${_ort_sha256})
+if(ANDROID)
+  set(_ort_url "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${ONNXRUNTIME_VERSION}/${_ort_pkg}.aar")
+else()
+  set(_ort_url "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/${_ort_pkg}.${_ort_ext}")
+endif()
+FetchContent_Declare(onnxruntime URL "${_ort_url}" URL_HASH SHA256=${_ort_sha256})
 FetchContent_MakeAvailable(onnxruntime)
 set(ORT_ROOT "${onnxruntime_SOURCE_DIR}")
+if(ANDROID)
+  set(ORT_INCLUDE "${ORT_ROOT}/headers")
+else()
+  set(ORT_INCLUDE "${ORT_ROOT}/include")
+endif()
 
 # --- tokenizer FFI (runtime HF tokenizer from tokenizer.json) --------------
 # Loads the model's own tokenizer.json (the exact HuggingFace tokenizer), so any
@@ -83,8 +95,22 @@ set(TOK_FFI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tok_ffi")
 # Build under the binary dir so a configure-and-build never writes to the source
 # tree (and so a fresh build dir gets a fresh crate build).
 set(TOK_FFI_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/tok_ffi")
+# A cross build names its Rust target; a native build leaves this empty.
+if(ANDROID)
+  set(_cargo_target "aarch64-linux-android")
+  set(_cargo_env "CC_aarch64_linux_android=${CMAKE_C_COMPILER}"
+    "CFLAGS_aarch64_linux_android=--target=aarch64-linux-android${ANDROID_NATIVE_API_LEVEL}"
+    "AR_aarch64_linux_android=${CMAKE_AR}")
+elseif(MINGW AND CMAKE_CROSSCOMPILING)
+  set(_cargo_target "x86_64-pc-windows-gnullvm")
+  set(_cargo_env "CC_x86_64_pc_windows_gnullvm=${CMAKE_C_COMPILER}"
+    "AR_x86_64_pc_windows_gnullvm=${CMAKE_AR}")
+endif()
+if(_cargo_target)
+  set(_cargo_args --target "${_cargo_target}")
+endif()
 set(TOK_FFI_LIB
-  "${TOK_FFI_TARGET_DIR}/release/${CMAKE_STATIC_LIBRARY_PREFIX}tok_ffi${CMAKE_STATIC_LIBRARY_SUFFIX}")
+  "${TOK_FFI_TARGET_DIR}/${_cargo_target}/release/${CMAKE_STATIC_LIBRARY_PREFIX}tok_ffi${CMAKE_STATIC_LIBRARY_SUFFIX}")
 
 add_custom_command(
   OUTPUT "${TOK_FFI_LIB}"
@@ -92,7 +118,8 @@ add_custom_command(
   # stale, rather than silently resolving something else. The release job
   # already builds this way; so must a local build, or they are not the same
   # binary.
-  COMMAND "${CARGO_EXECUTABLE}" build --release --locked
+  COMMAND ${CMAKE_COMMAND} -E env ${_cargo_env}
+          "${CARGO_EXECUTABLE}" build --release --locked ${_cargo_args}
           --manifest-path "${TOK_FFI_DIR}/Cargo.toml"
           --target-dir "${TOK_FFI_TARGET_DIR}"
   # Cargo.lock belongs here: `cargo update` rewrites it without touching
@@ -112,7 +139,7 @@ target_compile_definitions(ort-server PRIVATE
   ORT_SERVER_VERSION="${PROJECT_VERSION}"
   ORT_SERVER_ONNXRUNTIME_VERSION="${ONNXRUNTIME_VERSION}")
 target_include_directories(ort-server PRIVATE
-  "${ORT_ROOT}/include"
+  "${ORT_INCLUDE}"
   "${TOK_FFI_DIR}")
 target_link_libraries(ort-server PRIVATE
   httplib::httplib
@@ -125,11 +152,17 @@ if(WIN32)
   #   cargo rustc --release --manifest-path third_party/tok_ffi/Cargo.toml -- \
   #     --print native-static-libs
   target_link_libraries(ort-server PRIVATE
-    kernel32 ntdll userenv ws2_32 dbghelp)
+    kernel32 ntdll userenv ws2_32 dbghelp synchronization)
   target_link_libraries(ort-server PRIVATE "${ORT_ROOT}/lib/onnxruntime.lib")
   add_custom_command(TARGET ort-server POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${ORT_ROOT}/lib/onnxruntime.dll" "$<TARGET_FILE_DIR:ort-server>")
+elseif(ANDROID)
+  # Bionic has pthread and dl in libc.
+  add_library(onnxruntime SHARED IMPORTED)
+  set_target_properties(onnxruntime PROPERTIES
+    IMPORTED_LOCATION "${ORT_ROOT}/jni/${ANDROID_ABI}/libonnxruntime.so")
+  target_link_libraries(ort-server PRIVATE onnxruntime log m)
 else()
   # Same story as the WIN32 branch: libtok_ffi.a carries the Rust standard
   # library's code but not the platform libraries it calls. These resolve by

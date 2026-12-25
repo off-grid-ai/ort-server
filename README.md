@@ -8,8 +8,8 @@ A generic, self-contained **ONNX Runtime model server** for [Lemonade](https://g
 
 ## Scope
 
-ort-server serves **text-modality** ONNX graphs — classification today, embeddings
-and reranking next. Because it tokenizes from the model's own `tokenizer.json`,
+ort-server serves **text-modality** ONNX graphs: classification, embeddings and
+reranking. Because it tokenizes from the model's own `tokenizer.json`,
 any HuggingFace text classifier runs from a standard ONNX export with no per-model
 work. Vision and audio models are **out of scope by design**: those modalities are
 served by other Lemonade backends (images → stable-diffusion.cpp; audio →
@@ -118,7 +118,25 @@ Servers before 0.4.0 cut without reporting it: they send no `truncated`, and
 their `/health` carries no `version`. A missing field therefore means "unknown",
 never "fitted".
 
-Future capabilities (same server, new endpoints): `POST /embed`, `POST /rerank`.
+### Embeddings and reranking
+
+| Method | Path | Body | Response |
+|--------|------|------|----------|
+| POST | `/embeddings` | `{"input": "..." or ["...", ...]}` | OpenAI's shape, plus `truncated` per vector |
+| POST | `/rerank` | `{"query": "...", "documents": ["...", ...], "top_n": N?}` | `{"results": [{"index", "relevance_score", "truncated"}, ...]}`, best first |
+| GET | `/ran_on` | — | the device that did the work: `{"CPU": {"type", "description", "ops"}}` |
+
+A stock export picks its own task: an `...Model` architecture is `feature-extraction`
+(embeddings), and `...ForSequenceClassification` with **one** output is `text-ranking`
+(reranking). A route the loaded model cannot serve answers `400`.
+
+- Vectors are pooled as `1_Pooling/config.json` says, and scaled to unit length.
+  Without that file mean pooling is assumed, and the server says so at startup.
+  `manifest.json` can set `"pooling": "mean" | "cls"` and `"normalize": true | false`.
+- `relevance_score` is the model's raw logit, not a probability.
+- Texts run one at a time, so a result never depends on the rest of the request.
+- Text past `max_length` is cut the way HuggingFace does it (`truncation=True`): a
+  pair loses tokens from its longer text, and the special tokens stay.
 
 ## Model catalog tooling
 

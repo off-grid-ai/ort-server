@@ -11,7 +11,10 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use tokenizers::Tokenizer;
+use tokenizers::utils::truncation::{
+    truncate_encodings, TruncationDirection, TruncationParams, TruncationStrategy,
+};
+use tokenizers::{PostProcessor, Tokenizer};
 
 /// Opaque to C++: it only ever holds the pointer.
 pub struct TokHandle {
@@ -164,6 +167,118 @@ pub unsafe extern "C" fn tok_encoding_free(enc: *mut TokEncoding) {
     }
 }
 
+/// One model input: ids plus the segment id of every token.
+#[repr(C)]
+pub struct TokInput {
+    pub ids: *mut u32,
+    pub type_ids: *mut u32,
+    pub len: usize,
+    pub truncated: bool,
+}
+
+/// Tokenize one text, or a pair when `b` is not null, into at most `max_len`
+/// tokens. The crate's own truncation and post-processing run here, in
+/// HuggingFace's order: cut the texts first, then add the special tokens, so a
+/// cut never drops a separator and the segment ids come from the model's own
+/// template.
+///
+/// # Safety
+/// `handle` must come from `tok_new`, `a` (and `b`, unless null) must point to
+/// their lengths in readable bytes, and `out` to writable `TokInput` storage.
+#[no_mangle]
+pub unsafe extern "C" fn tok_encode_input(
+    handle: *const TokHandle,
+    a: *const u8,
+    a_len: usize,
+    b: *const u8,
+    b_len: usize,
+    max_len: usize,
+    out: *mut TokInput,
+) -> bool {
+    if handle.is_null() || a.is_null() || out.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let tok = unsafe { &(*handle).inner };
+        let Ok(a) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(a, a_len) }) else {
+            return false;
+        };
+        let b = if b.is_null() {
+            None
+        } else {
+            match std::str::from_utf8(unsafe { std::slice::from_raw_parts(b, b_len) }) {
+                Ok(s) => Some(s),
+                Err(_) => return false,
+            }
+        };
+        let Ok(first) = tok.encode_char_offsets(a, false) else {
+            return false;
+        };
+        let second = match b.map(|s| tok.encode_char_offsets(s, false)) {
+            None => None,
+            Some(Ok(e)) => Some(e),
+            Some(Err(_)) => return false,
+        };
+        let added = tok
+            .get_post_processor()
+            .map_or(0, |p| p.added_tokens(second.is_some()));
+        if max_len <= added {
+            return false;
+        }
+        let before = first.len() + second.as_ref().map_or(0, |e| e.len());
+        let params = TruncationParams {
+            direction: TruncationDirection::Right,
+            max_length: max_len - added,
+            strategy: TruncationStrategy::LongestFirst,
+            stride: 0,
+        };
+        let Ok((first, second)) = truncate_encodings(first, second, &params) else {
+            return false;
+        };
+        let truncated = first.len() + second.as_ref().map_or(0, |e| e.len()) < before;
+        let Ok(enc) = tok.post_process(first, second, true) else {
+            return false;
+        };
+        let ids: Vec<u32> = enc.get_ids().to_vec();
+        let type_ids: Vec<u32> = enc.get_type_ids().to_vec();
+        if type_ids.len() != ids.len() {
+            return false;
+        }
+        let len = ids.len();
+        unsafe {
+            *out = TokInput {
+                ids: Box::into_raw(ids.into_boxed_slice()) as *mut u32,
+                type_ids: Box::into_raw(type_ids.into_boxed_slice()) as *mut u32,
+                len,
+                truncated,
+            };
+        }
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Release one `tok_encode_input` result. A second call is a no-op.
+///
+/// # Safety
+/// `input` must be null, or filled by a successful `tok_encode_input`.
+#[no_mangle]
+pub unsafe extern "C" fn tok_input_free(input: *mut TokInput) {
+    if input.is_null() {
+        return;
+    }
+    unsafe {
+        let i = &mut *input;
+        if !i.ids.is_null() {
+            drop(Vec::from_raw_parts(i.ids, i.len, i.len));
+            drop(Vec::from_raw_parts(i.type_ids, i.len, i.len));
+        }
+        i.ids = ptr::null_mut();
+        i.type_ids = ptr::null_mut();
+        i.len = 0;
+    }
+}
+
 /// Release a tokenizer from `tok_new`.
 ///
 /// # Safety
@@ -290,6 +405,46 @@ mod tests {
             tok_encoding_free(&mut enc);
             tok_free(h);
         }
+    }
+
+    /// A pair that does not fit loses tokens from its longer text, and keeps the
+    /// separators and segment ids of the model's own template.
+    #[test]
+    fn a_long_pair_is_cut_from_its_longer_text() {
+        let json = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],
+            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},
+            "post_processor":{"type":"BertProcessing","sep":["[SEP]",2],"cls":["[CLS]",1]},
+            "decoder":null,"model":{"type":"WordLevel",
+            "vocab":{"[UNK]":0,"[CLS]":1,"[SEP]":2,"q":3,"p":4},"unk_token":"[UNK]"}}"#;
+        let h = unsafe { tok_new(json.as_ptr(), json.len()) };
+        assert!(!h.is_null());
+        let run = |b: &str, max: usize| {
+            let mut out = std::mem::MaybeUninit::<TokInput>::uninit();
+            let ok = unsafe {
+                tok_encode_input(h, b"q q".as_ptr(), 3, b.as_ptr(), b.len(), max, out.as_mut_ptr())
+            };
+            ok.then(|| {
+                let mut i = unsafe { out.assume_init() };
+                let ids = unsafe { std::slice::from_raw_parts(i.ids, i.len) }.to_vec();
+                let types = unsafe { std::slice::from_raw_parts(i.type_ids, i.len) }.to_vec();
+                let cut = i.truncated;
+                unsafe {
+                    tok_input_free(&mut i);
+                    tok_input_free(&mut i); // double free must be a no-op
+                }
+                (ids, types, cut)
+            })
+        };
+        assert_eq!(
+            run("p p", 9),
+            Some((vec![1, 3, 3, 2, 4, 4, 2], vec![0, 0, 0, 0, 1, 1, 1], false))
+        );
+        assert_eq!(
+            run("p p p p p p", 8),
+            Some((vec![1, 3, 3, 2, 4, 4, 4, 2], vec![0, 0, 0, 0, 1, 1, 1, 1], true))
+        );
+        assert_eq!(run("p", 3), None, "no room beside the special tokens");
+        unsafe { tok_free(h) };
     }
 
     #[test]

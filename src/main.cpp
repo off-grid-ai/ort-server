@@ -3,15 +3,17 @@
 // CPU EP. Serves three shapes of model from a plain exported ONNX graph plus
 // the model's own HuggingFace tokenizer.json:
 //
+//   feature-extraction    one text -> one vector (POST /embeddings)
+//   text-ranking          a query and a passage -> one score (POST /rerank)
 //   text-classification   input_ids/attention_mask[/token_type_ids] -> [1, L]
 //   token-classification  same inputs                              -> [1, T, L]
 //   zero-shot-classification
 //                         input_ids/attention_mask/text_pool/category_pool
 //                                                                  -> [1, R]
 //
-// The first two take their label list from manifest.json (or infer the whole
+// The classifiers take their label list from manifest.json (or infer the whole
 // contract from a stock export's config.json) and answer /classify with a score
-// per label. The third takes its labels from the REQUEST — the caller sends a
+// per label. The zero-shot task takes its labels from the REQUEST — the caller sends a
 // `labels` array and the server builds the two pooling grids the model needs to
 // score them (docs/ZERO-SHOT-ROUTER.md).
 
@@ -26,10 +28,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -70,6 +74,10 @@ constexpr const char* kElision = "\n...\n";
 // Share of the text budget given to the head; the rest goes to the tail.
 constexpr size_t kTextHeadDivisor = 3;
 
+// Tasks named after what HuggingFace calls the same models.
+constexpr const char* kEmbeddings = "feature-extraction";
+constexpr const char* kReranking = "text-ranking";
+
 struct Manifest {
     // "text-classification" | "token-classification" | "zero-shot-classification"
     std::string task;
@@ -83,7 +91,12 @@ struct Manifest {
     int max_label_chars = 0;
     long long max_grid_cells = 0;
 
+    std::string pooling = "mean";       // embeddings only; "mean" | "cls"
+    bool normalize = true;              // embeddings only; unit-length vectors
+
     bool zero_shot() const { return task == kZeroShot; }
+    bool embeddings() const { return task == kEmbeddings; }
+    bool reranking() const { return task == kReranking; }
 };
 
 void apply_zero_shot_limits(Manifest& m) {
@@ -349,6 +362,26 @@ void apply_zero_shot_max_length(const json& tokenizer_json, const fs::path& dir,
         "in manifest.json explicitly");
 }
 
+// How a sentence-transformers export turns token vectors into one vector.
+// Without its 1_Pooling/config.json the answer is a guess, so say which.
+void apply_pooling_config(const fs::path& dir, Manifest& m) {
+    const json p = read_json_if_present(dir / "1_Pooling" / "config.json");
+    if (p.empty()) {
+        fprintf(stderr,
+                "ort-server: no 1_Pooling/config.json; assuming MEAN pooling. If this "
+                "model pools its first token, supply a manifest.json with "
+                "\"pooling\": \"cls\" — otherwise the vectors will be wrong.\n");
+        return;
+    }
+    const bool mean = p.value("pooling_mode_mean_tokens", false);
+    const bool cls = p.value("pooling_mode_cls_token", false);
+    if (mean == cls) {
+        throw std::runtime_error("unsupported pooling in 1_Pooling/config.json "
+                                 "(expected exactly one of mean and cls)");
+    }
+    m.pooling = mean ? "mean" : "cls";
+}
+
 Manifest manifest_from_json(const fs::path& dir, const json& tokenizer_json) {
     std::ifstream f(dir / "manifest.json");
     if (!f) throw std::runtime_error("cannot open manifest.json in " + dir.string());
@@ -356,10 +389,10 @@ Manifest manifest_from_json(const fs::path& dir, const json& tokenizer_json) {
     Manifest m;
     m.task = j.at("task").get<std::string>();
     if (m.task != "text-classification" && m.task != "token-classification" &&
-        m.task != kZeroShot) {
+        m.task != kZeroShot && !m.embeddings() && !m.reranking()) {
         throw std::runtime_error("unsupported task in manifest.json: '" + m.task +
-                                 "' (expected text-classification, token-classification "
-                                 "or " + kZeroShot + ")");
+                                 "' (expected text-classification, token-classification, " +
+                                 kZeroShot + ", " + kEmbeddings + " or " + kReranking + ")");
     }
     // Even with an explicit manifest, the tokenization/mask conventions for this
     // task still have to hold for this architecture.
@@ -443,6 +476,17 @@ Manifest manifest_from_json(const fs::path& dir, const json& tokenizer_json) {
         }
         return m;
     }
+    if (m.embeddings()) {
+        apply_pooling_config(dir, m);
+        if (j.contains("pooling")) m.pooling = j["pooling"].get<std::string>();
+        if (j.contains("normalize")) m.normalize = j["normalize"].get<bool>();
+        if (m.pooling != "mean" && m.pooling != "cls") {
+            throw std::runtime_error("unsupported pooling: " + m.pooling +
+                                     " (expected mean or cls)");
+        }
+    }
+    // Vectors and ranking scores have no labels.
+    if (m.embeddings() || m.reranking()) return m;
     parse_id2label(j.at("id2label"), m, "manifest.json");
     return m;
 }
@@ -472,7 +516,13 @@ Manifest manifest_from_hf_config(const fs::path& dir, const json& tokenizer_json
     } else if (ends_with(arch, "ForTokenClassification")) {
         m.task = "token-classification";
     } else if (ends_with(arch, "ForSequenceClassification")) {
-        m.task = "text-classification";
+        // One output is a relevance score, not a set of labels.
+        const bool one_output =
+            (j.contains("id2label") && j["id2label"].is_object() && j["id2label"].size() == 1) ||
+            (!j.contains("id2label") && j.value("num_labels", 2) == 1);
+        m.task = one_output ? kReranking : "text-classification";
+    } else if (ends_with(arch, "Model")) {
+        m.task = kEmbeddings;
     } else {
         throw std::runtime_error("cannot infer task from config.json architecture '" +
                                  arch + "'; provide a manifest.json");
@@ -482,6 +532,12 @@ Manifest manifest_from_hf_config(const fs::path& dir, const json& tokenizer_json
     if (m.zero_shot()) {
         m.score_normalization = "softmax";
         apply_zero_shot_max_length(tokenizer_json, dir, m);
+        return m;
+    }
+
+    if (m.embeddings() || m.reranking()) {
+        if (m.embeddings()) apply_pooling_config(dir, m);
+        apply_inferred_max_length(read_json_if_present(dir / "tokenizer_config.json"), j, m);
         return m;
     }
 
@@ -781,10 +837,62 @@ public:
     Model& operator=(const Model&) = delete;
 
     bool zero_shot() const { return manifest_.zero_shot(); }
+    const std::string& task() const { return manifest_.task; }
+    uint64_t runs() const { return runs_; }
+
+    // One vector for one text. Texts run one at a time, so a vector never
+    // depends on what else was in the request.
+    json embed(const std::string& text) {
+        require_task(kEmbeddings, "/embeddings");
+        bool truncated = false;
+        Bindings b = encode_input(text, nullptr, truncated);
+        auto outputs = run(b);
+        std::vector<int64_t> shape;
+        const float* v = float_logits(outputs[0], shape);
+        if (shape.size() != 3 || shape[1] != b.seq_len || shape[2] <= 0) {
+            throw std::runtime_error("embedding models must output [batch, tokens, size]");
+        }
+        const size_t tokens = static_cast<size_t>(shape[1]);
+        const size_t size = static_cast<size_t>(shape[2]);
+        std::vector<float> out(v, v + size);
+        if (manifest_.pooling == "mean") {
+            std::vector<double> sum(size, 0.0);
+            for (size_t t = 0; t < tokens; ++t) {
+                for (size_t i = 0; i < size; ++i) sum[i] += v[t * size + i];
+            }
+            for (size_t i = 0; i < size; ++i) out[i] = static_cast<float>(sum[i] / tokens);
+        }
+        if (manifest_.normalize) {
+            double sq = 0.0;
+            for (float x : out) sq += static_cast<double>(x) * x;
+            const double len = std::sqrt(sq);
+            if (len > 0) for (float& x : out) x = static_cast<float>(x / len);
+        }
+        return json{{"embedding", out}, {"tokens", tokens}, {"truncated", truncated}};
+    }
+
+    // The model's own relevance score for one passage: a raw logit, higher is
+    // more relevant.
+    json score(const std::string& query, const std::string& passage) {
+        require_task(kReranking, "/rerank");
+        bool truncated = false;
+        Bindings b = encode_input(query, &passage, truncated);
+        auto outputs = run(b);
+        std::vector<int64_t> shape;
+        const float* v = float_logits(outputs[0], shape);
+        if (shape.empty() || shape.back() != 1) {
+            throw std::runtime_error("reranking models must output one score per pair");
+        }
+        return json{{"relevance_score", v[0]}, {"tokens", b.seq_len}, {"truncated", truncated}};
+    }
 
     // Single entry point for /classify: the presence of a request `labels` list
     // has to agree with what the loaded model is, in both directions.
     json handle(const std::string& text, const std::vector<std::string>* labels, int top_k) {
+        if (manifest_.embeddings() || manifest_.reranking()) {
+            throw InvalidInput("/classify needs a classification model; this model's task is " +
+                               manifest_.task);
+        }
         if (zero_shot() && !labels) {
             throw InvalidInput(
                 "this model scores a label list supplied per request; include a "
@@ -848,6 +956,32 @@ private:
         return out;
     }
 
+    void require_task(const char* task, const char* route) const {
+        if (manifest_.task != task) {
+            throw InvalidInput(std::string(route) + " needs a " + task +
+                               " model; this model's task is " + manifest_.task);
+        }
+    }
+
+    // One text, or a pair, with the segment ids the model's template gives it.
+    Bindings encode_input(const std::string& a, const std::string* b, bool& truncated) const {
+        TokInput in{};
+        if (!tok_encode_input(tokenizer_.get(), reinterpret_cast<const uint8_t*>(a.data()),
+                              a.size(), b ? reinterpret_cast<const uint8_t*>(b->data()) : nullptr,
+                              b ? b->size() : 0, static_cast<size_t>(manifest_.max_length), &in)) {
+            throw std::runtime_error("tokenization failed");
+        }
+        Bindings out;
+        out.input_ids.assign(in.ids, in.ids + in.len);
+        out.token_type_ids.assign(in.type_ids, in.type_ids + in.len);
+        out.attention_mask.assign(in.len, 1);
+        out.seq_len = static_cast<int64_t>(in.len);
+        truncated = in.truncated;
+        tok_input_free(&in);
+        if (out.input_ids.empty()) throw InvalidInput("the text holds nothing this tokenizer keeps");
+        return out;
+    }
+
     std::vector<Ort::Value> run(Bindings& b) {
         auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         std::vector<Ort::Value> inputs;
@@ -859,6 +993,7 @@ private:
         }
         std::vector<const char*> out_names;
         for (const auto& n : output_names_) out_names.push_back(n.c_str());
+        ++runs_;
         return session_.Run(Ort::RunOptions{nullptr}, in_names.data(), inputs.data(),
                             inputs.size(), out_names.data(), out_names.size());
     }
@@ -1218,6 +1353,7 @@ private:
     Ort::Session session_{nullptr};
     Ort::AllocatorWithDefaultOptions alloc_;
     std::unique_ptr<TokHandle, decltype(&tok_free)> tokenizer_{nullptr, tok_free};
+    std::atomic<uint64_t> runs_{0};
     bool verbose_ = false;
     int64_t pad_id_ = -1;  // >= 0 when tokenizer.json enables padding
     std::set<int64_t> special_ids_;
@@ -1238,9 +1374,10 @@ int main(int argc, char** argv) {
         Model model(args.model_path, args.verbose, args.limits);
 
         httplib::Server srv;
-        srv.Get("/health", [](const httplib::Request&, httplib::Response& res) {
+        srv.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
             res.set_content(json{{"status", "ok"},
                                  {"version", ORT_SERVER_VERSION},
+                                 {"task", model.task()},
                                  {"onnxruntime", ORT_SERVER_ONNXRUNTIME_VERSION}}.dump(),
                             "application/json");
         });
@@ -1281,6 +1418,75 @@ int main(int argc, char** argv) {
                 res.status = 500;
                 res.set_content(json{{"error", e.what()}}.dump(), "application/json");
             }
+        });
+
+        // Which device did the work. Only the CPU provider is ever registered, so
+        // every operation ran there; a build that adds another must count per node.
+        srv.Get("/ran_on", [&](const httplib::Request&, httplib::Response& res) {
+            res.set_content(json{{"CPU", {{"type", "CPU"},
+                                          {"description", "ONNX Runtime " ORT_SERVER_ONNXRUNTIME_VERSION},
+                                          {"ops", model.runs()}}}}.dump(),
+                            "application/json");
+        });
+        // Runs one route: a bad request answers 400, a failed run 500.
+        auto answer = [](httplib::Response& res, const std::function<json()>& work) {
+            try {
+                res.set_content(work().dump(), "application/json");
+            } catch (const json::exception& e) {
+                res.status = 400;
+                res.set_content(json{{"error", e.what()}}.dump(), "application/json");
+            } catch (const InvalidInput& e) {
+                res.status = 400;
+                res.set_content(json{{"error", e.what()}}.dump(), "application/json");
+            } catch (const std::exception& e) {
+                res.status = 500;
+                res.set_content(json{{"error", e.what()}}.dump(), "application/json");
+            }
+        };
+        // OpenAI's shape: input is a string or an array of strings.
+        srv.Post("/embeddings", [&](const httplib::Request& req, httplib::Response& res) {
+            answer(res, [&]() -> json {
+                const json body = json::parse(req.body);
+                const json& input = body.at("input");
+                const auto texts = input.is_string()
+                                       ? std::vector<std::string>{input.get<std::string>()}
+                                       : input.get<std::vector<std::string>>();
+                json data = json::array();
+                size_t tokens = 0;
+                for (size_t i = 0; i < texts.size(); ++i) {
+                    json one = model.embed(texts[i]);
+                    tokens += one["tokens"].get<size_t>();
+                    data.push_back({{"object", "embedding"}, {"index", i},
+                                    {"embedding", std::move(one["embedding"])},
+                                    {"truncated", one["truncated"]}});
+                }
+                return json{{"object", "list"}, {"data", std::move(data)},
+                            {"usage", {{"prompt_tokens", tokens}, {"total_tokens", tokens}}}};
+            });
+        });
+        // Jina's shape. Results come back best first; scores are raw logits.
+        srv.Post("/rerank", [&](const httplib::Request& req, httplib::Response& res) {
+            answer(res, [&]() -> json {
+                const json body = json::parse(req.body);
+                const auto query = body.at("query").get<std::string>();
+                const auto docs = body.at("documents").get<std::vector<std::string>>();
+                std::vector<json> results;
+                size_t tokens = 0;
+                for (size_t i = 0; i < docs.size(); ++i) {
+                    json one = model.score(query, docs[i]);
+                    tokens += one["tokens"].get<size_t>();
+                    results.push_back({{"index", i},
+                                       {"relevance_score", one["relevance_score"]},
+                                       {"truncated", one["truncated"]}});
+                }
+                std::stable_sort(results.begin(), results.end(), [](const json& a, const json& b) {
+                    return a["relevance_score"].get<float>() > b["relevance_score"].get<float>();
+                });
+                const int top_n = body.value("top_n", 0);
+                if (top_n > 0 && static_cast<size_t>(top_n) < results.size()) results.resize(top_n);
+                return json{{"object", "list"}, {"results", results},
+                            {"usage", {{"prompt_tokens", tokens}, {"total_tokens", tokens}}}};
+            });
         });
 
         if (!srv.listen("127.0.0.1", args.port)) {
