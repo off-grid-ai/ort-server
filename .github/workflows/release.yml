@@ -31,6 +31,8 @@ jobs:
           - { os: ubuntu-latest,    platform: linux-x64,   archive: tar }
           - { os: ubuntu-24.04-arm, platform: linux-arm64, archive: tar }
           - { os: macos-latest,     platform: macos-arm64, archive: tar }
+          # Cross-built with the NDK. Built and packaged here, not run: no runner is an Android device.
+          - { os: ubuntu-latest,    platform: android-arm64, archive: tar }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +41,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.88"  # pinned: the tokenizer stack is statically linked
+          targets: ${{ matrix.platform == 'android-arm64' && 'aarch64-linux-android' || '' }}
 
       # On the native arm64 runner, the Rust onig_sys crate's cc-rs build looks
       # for a cross-prefixed "aarch64-unknown-linux-gnu-gcc"; give it exactly that
@@ -75,7 +78,14 @@ jobs:
       # dependency.
       - name: Configure
         shell: bash
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        run: |
+          ARGS=()
+          if [ "${{ matrix.platform }}" = "android-arm64" ]; then
+            ARGS=(-DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake"
+                  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_static
+                  -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER)
+          fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "${ARGS[@]}"
 
       - name: Build
         run: cmake --build build --config Release --parallel
@@ -119,6 +129,8 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp build/Release/ort-server.exe stage/
             cp build/Release/onnxruntime.dll stage/
+          elif [ "${{ matrix.platform }}" = "android-arm64" ]; then
+            cp build/ort-server build/_deps/onnxruntime-src/jni/arm64-v8a/libonnxruntime.so stage/
           else
             cp build/ort-server stage/
             # Skip directories (macOS ships a .dSYM debug-symbol dir alongside).
@@ -131,9 +143,19 @@ jobs:
           # copyright + permission notice with binary distributions).
           mkdir -p stage/licenses
           cp third_party_licenses/* stage/licenses/
-          # ORT texts come from the exact version-pinned upstream package.
-          cp build/_deps/onnxruntime-src/LICENSE stage/licenses/onnxruntime-LICENSE
-          cp build/_deps/onnxruntime-src/ThirdPartyNotices.txt stage/licenses/onnxruntime-ThirdPartyNotices.txt
+          # ORT texts come from the exact version-pinned upstream package. The Android
+          # package has none, so take them from the same version's source tag.
+          if [ "${{ matrix.platform }}" = "android-arm64" ]; then
+            V=$(sed -n 's/^set(ONNXRUNTIME_VERSION "\{0,1\}\([0-9.]*\).*/\1/p' CMakeLists.txt)
+            [ -n "$V" ] || { echo "FAIL: no ONNXRUNTIME_VERSION in CMakeLists.txt"; exit 1; }
+            for f in LICENSE ThirdPartyNotices.txt; do
+              curl -fsSL --retry 3 -o "stage/licenses/onnxruntime-$f" \
+                "https://raw.githubusercontent.com/microsoft/onnxruntime/v$V/$f"
+            done
+          else
+            cp build/_deps/onnxruntime-src/LICENSE stage/licenses/onnxruntime-LICENSE
+            cp build/_deps/onnxruntime-src/ThirdPartyNotices.txt stage/licenses/onnxruntime-ThirdPartyNotices.txt
+          fi
           # The generated Rust crate list (see "Generate crate license notices").
           cp rust-crates-NOTICES.html stage/licenses/
 
@@ -151,7 +173,8 @@ jobs:
       # Smoke-test the PACKAGED archive, not the build tree: extract to a fresh
       # dir and classify a tiny committed fixture. This is exactly what lemond
       # downloads, so it also proves the bundled runtime library resolves.
-      - name: Smoke test packaged /classify
+      - name: Smoke test the packaged archive
+        if: matrix.platform != 'android-arm64'
         shell: bash
         run: |
           mkdir -p smoke
@@ -176,6 +199,7 @@ jobs:
       # machine (OpenSSL, zlib) runs here and dies with STATUS_DLL_NOT_FOUND on
       # a clean host. Enforce that the packaged binary is self-contained.
       - name: Check the packaged binary is self-contained
+        if: matrix.platform != 'android-arm64'
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
@@ -203,6 +227,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: { path: dist, merge-multiple: true }
+      - run: cd dist && sha256sum ort-server-* > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
