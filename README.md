@@ -160,6 +160,9 @@ cmake --build build --config Release
 ./build/ort-server --model-path <model-dir> --port 8100
 ```
 
+`--model-path` also takes one `.onnx` file. In a HuggingFace repo that keeps its graphs in `onnx/`,
+the tokenizer and config are read from the folder above.
+
 CMake fetches ONNX Runtime, cpp-httplib, and nlohmann/json (see `CMakeLists.txt`) and builds `third_party/tok_ffi` in-tree. `tok_ffi` is a Rust static lib, so **cargo/rustup must be on PATH** to build ort-server from source (build-time only — users of the prebuilt binary need nothing).
 
 ## Releases

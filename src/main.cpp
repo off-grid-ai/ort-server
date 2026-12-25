@@ -144,7 +144,7 @@ long long positive_arg(const std::string& flag, const char* raw,
 }
 
 constexpr const char* kUsage =
-    "usage: ort-server --model-path <dir> --port <n> [--verbose]\n"
+    "usage: ort-server --model-path <dir or .onnx file> --port <n> [--verbose]\n"
     "       [--max-length <n>] [--max-labels <n>] [--max-label-chars <n>]\n"
     "       [--max-grid-cells <n>]\n"
     "  --max-length sets a zero-shot-classification model's window; on any other\n"
@@ -743,10 +743,27 @@ size_t tail_chars_for(const Encoded& t, size_t budget, size_t total_chars) {
     return i < t.size() ? static_cast<size_t>(t.starts[i]) : total_chars;
 }
 
+// The graph to run, and the directory that holds its tokenizer.json and config.json.
+struct ModelFiles {
+    fs::path dir;
+    fs::path graph;
+};
+
+// --model-path names a directory with model.onnx in it, or one .onnx file. A
+// HuggingFace repo keeps its graphs in onnx/, several precisions side by side,
+// with one tokenizer and config in the folder above: name the file to run.
+ModelFiles find_model_files(const fs::path& path) {
+    if (!fs::is_regular_file(path)) return {path, path / "model.onnx"};
+    fs::path dir = path.parent_path();
+    if (!fs::exists(dir / "tokenizer.json") && dir.filename() == "onnx") dir = dir.parent_path();
+    return {dir, path};
+}
+
 class Model {
 public:
-    Model(const fs::path& dir, bool verbose, const LimitOverrides& cli = {})
+    Model(const fs::path& model_path, bool verbose, const LimitOverrides& cli = {})
         : env_(ORT_LOGGING_LEVEL_WARNING, "ort-server"), verbose_(verbose) {
+        const auto [dir, graph] = find_model_files(fs::absolute(model_path));
         std::string blob = load_bytes(dir / "tokenizer.json");
 
         // Parse BEFORE handing the blob to the Rust tokenizer so a truncated or
@@ -820,7 +837,7 @@ public:
 
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(0);
-        session_ = Ort::Session(env_, (dir / "model.onnx").c_str(), opts);
+        session_ = Ort::Session(env_, graph.c_str(), opts);
 
         size_t n_in = session_.GetInputCount();
         for (size_t i = 0; i < n_in; ++i) {

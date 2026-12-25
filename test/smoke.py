@@ -286,6 +286,14 @@ def check_embeddings(binary, tmp):
     with Server(binary, raw) as s:
         check("P: manifest server ready", s.wait_ready())
         check("P: GOLDEN manifest turns normalizing off", matches(vectors(texts)[2], "mean_raw"))
+    # HuggingFace's own layout: several graphs in onnx/, tokenizer and config above.
+    hub = variant(embed, tmp, "embed-hub")
+    (hub / "onnx").mkdir()
+    (hub / "model.onnx").rename(hub / "onnx" / "model_quantized.onnx")
+    (hub / "onnx" / "model.onnx").write_bytes(b"another precision, not asked for")
+    with Server(binary, hub / "onnx" / "model_quantized.onnx") as s:
+        check("P: a named .onnx file in onnx/ is ready", s.wait_ready())
+        check("P: GOLDEN the named file is the one that runs", matches(vectors(texts)[2], "mean"))
     bad = variant(embed, tmp, "embed-bad")
     (bad / "manifest.json").write_text(json.dumps({"task": "feature-extraction", "pooling": "max"}))
     with Server(binary, bad) as s:
